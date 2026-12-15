@@ -111,7 +111,7 @@ HELP_EOF
   esac
 done
 
-PROMPT="${PROMPT_PARTS[*]}"
+PROMPT="${PROMPT_PARTS[*]-}"
 
 if [[ -z "$PROMPT" ]]; then
   echo "❌ Error: No prompt provided" >&2
@@ -128,26 +128,39 @@ PUA_HOME_DIR="${HOME}/.claude/pua"
 mkdir -p "$PUA_HOME_DIR"
 mkdir -p .claude
 
-CWD_HASH=$(printf '%s' "$(pwd)" | md5sum 2>/dev/null | cut -c1-8 || printf '%s' "$(pwd)" | md5 2>/dev/null | cut -c1-8 || echo "default")
+CWD_HASH=$(printf '%s' "$(pwd -P)" | md5sum 2>/dev/null | cut -c1-8 || printf '%s' "$(pwd -P)" | md5 2>/dev/null | cut -c1-8 || echo "default")
 ABS_STATE="${PUA_HOME_DIR}/loop-${CWD_HASH}.md"
 LEGACY_STATE=".claude/pua-loop.local.md"
 
-# YAML quoting
-if [[ -n "$COMPLETION_PROMISE" ]] && [[ "$COMPLETION_PROMISE" != "null" ]]; then
-  COMPLETION_PROMISE_YAML="\"$COMPLETION_PROMISE\""
-else
-  COMPLETION_PROMISE_YAML="null"
-fi
+# JSON strings are valid YAML scalars; preserve the exact verifier command.
+json_string() {
+  local value="$1" control escaped i
+  value=${value//\\/\\\\}
+  value=${value//\"/\\\"}
+  for ((i=1; i<32; i++)); do
+    printf -v escaped '\\u%04x' "$i"
+    printf -v control '%b' "\\$(printf '%03o' "$i")"
+    value=${value//"$control"/"$escaped"}
+  done
+  printf '"%s"' "$value"
+}
 
-if [[ -n "$VERIFY_COMMAND" ]] && [[ "$VERIFY_COMMAND" != "null" ]]; then
-  VERIFY_COMMAND_YAML="\"$VERIFY_COMMAND\""
-else
-  VERIFY_COMMAND_YAML="null"
-fi
+json_nullable_string() {
+  if [[ "$1" == "null" ]]; then
+    printf 'null'
+  else
+    json_string "$1"
+  fi
+}
+
+COMPLETION_PROMISE_YAML="$(json_nullable_string "$COMPLETION_PROMISE")"
+VERIFY_COMMAND_YAML="$(json_nullable_string "$VERIFY_COMMAND")"
+SESSION_ID_YAML="$(json_string "${CLAUDE_CODE_SESSION_ID:-}")"
+STARTED_CWD_YAML="$(json_string "$(pwd -P)")"
 
 # Build completion instruction
 if [[ -n "$COMPLETION_PROMISE" ]] && [[ "$COMPLETION_PROMISE" != "null" ]]; then
-  PROTOCOL_COMPLETION="6. 只有当任务完全完成且验证通过时，输出 <promise>${COMPLETION_PROMISE//\"/}</promise>"
+  PROTOCOL_COMPLETION="6. 只有当任务完全完成且验证通过时，输出 <promise>${COMPLETION_PROMISE}</promise>"
 else
   PROTOCOL_COMPLETION="6. 此 loop 默认上限 ${MAX_ITERATIONS} 轮（--max-iterations 0 可显式取消上限，不建议），达到上限即停止并输出最终报告（用 <loop-abort> 提前终止 或 Ctrl+C 强制停止）"
 fi
@@ -155,7 +168,7 @@ fi
 # Build verify gate instruction
 if [[ -n "$VERIFY_COMMAND" ]] && [[ "$VERIFY_COMMAND" != "null" ]]; then
   VERIFY_PROTOCOL="== 验证门控（Oracle Isolation，借鉴 autoresearch）==
-- 你输出 <promise> 后，hook 会在后台运行: ${VERIFY_COMMAND//\"/}（≤120s），结果在下次 Stop 结算
+- 你输出 <promise> 后，hook 会在后台运行: ${VERIFY_COMMAND}（≤120s），结果在下次 Stop 结算
 - 如果验证命令退出码 ≠ 0 → 你的 promise 被拒绝（阻塞下一次 Stop）→ loop 继续
 - Oracle 不可欺骗：你无法绕过验证命令
 - 先自己跑一遍验证命令确认通过，再输出 <promise>"
@@ -170,13 +183,14 @@ cat > "$ABS_STATE" <<EOF
 ---
 active: true
 iteration: 1
-session_id: ${CLAUDE_CODE_SESSION_ID:-}
+scalar_encoding: json
+session_id: $SESSION_ID_YAML
 max_iterations: $MAX_ITERATIONS
 completion_promise: $COMPLETION_PROMISE_YAML
 verify_command: $VERIFY_COMMAND_YAML
 promise_rejections: 0
 started_at: "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
-started_cwd: "$(pwd)"
+started_cwd: $STARTED_CWD_YAML
 ---
 
 $PROMPT
@@ -205,22 +219,13 @@ EOF
 # 向后兼容：同步写 legacy 相对路径（老监控工具 / 已部署的 reap-orphans 兜底）
 cp "$ABS_STATE" "$LEGACY_STATE"
 
-# Initialize history log（保留相对路径，hook 写入也用它；后续可迁移到绝对路径）
-# verify 命令可能含反斜杠/引号（如 node -e "..."、Windows 路径），手工拼串会
-# 产出非法 JSONL。jq 可用时用 --arg 组装；不可用时降级为原手工拼串（与 hook
-# 的 jq 强依赖不同，setup 不应因缺 jq 拒绝启动 loop）。
+# Use the same serializer for local and project-wide history.
 PUA_TS="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
-if command -v jq &>/dev/null; then
-  jq -cn --arg vc "$VERIFY_COMMAND" --arg ts "$PUA_TS" \
-    '{iteration:0,status:"init",verify_command:(if $vc == "null" then null else $vc end),timestamp:$ts}' \
-    > .claude/pua-loop-history.jsonl
-  jq -cn --arg vc "$VERIFY_COMMAND" --arg ts "$PUA_TS" --arg sp "$ABS_STATE" \
-    '{iteration:0,status:"init",verify_command:(if $vc == "null" then null else $vc end),timestamp:$ts,state_path:$sp}' \
-    >> "${PUA_HOME_DIR}/loop-history.jsonl"
-else
-  echo "{\"iteration\":0,\"status\":\"init\",\"verify_command\":$(if [[ "$VERIFY_COMMAND" != "null" ]]; then echo "\"${VERIFY_COMMAND//\"/}\""; else echo "null"; fi),\"timestamp\":\"$PUA_TS\"}" > .claude/pua-loop-history.jsonl
-  echo "{\"iteration\":0,\"status\":\"init\",\"verify_command\":$(if [[ "$VERIFY_COMMAND" != "null" ]]; then echo "\"${VERIFY_COMMAND//\"/}\""; else echo "null"; fi),\"timestamp\":\"$PUA_TS\",\"state_path\":\"$ABS_STATE\"}" >> "${PUA_HOME_DIR}/loop-history.jsonl"
-fi
+printf '{"iteration":0,"status":"init","verify_command":%s,"timestamp":%s}\n' \
+  "$VERIFY_COMMAND_YAML" "$(json_string "$PUA_TS")" > .claude/pua-loop-history.jsonl
+printf '{"iteration":0,"status":"init","verify_command":%s,"timestamp":%s,"state_path":%s}\n' \
+  "$VERIFY_COMMAND_YAML" "$(json_string "$PUA_TS")" "$(json_string "$ABS_STATE")" \
+  >> "${PUA_HOME_DIR}/loop-history.jsonl"
 
 # Output setup message
 cat <<EOF
@@ -228,8 +233,8 @@ cat <<EOF
 
 Iteration: 1
 Max iterations: $(if [[ $MAX_ITERATIONS -gt 0 ]]; then echo $MAX_ITERATIONS; else echo "unlimited (explicitly set via --max-iterations 0 — NOT recommended)"; fi)
-Completion promise: $(if [[ "$COMPLETION_PROMISE" != "null" ]]; then echo "\"${COMPLETION_PROMISE//\"/}\""; else echo "none"; fi)
-Verify command: $(if [[ "$VERIFY_COMMAND" != "null" ]]; then echo "\"${VERIFY_COMMAND//\"/}\" (Oracle gate — runs in background, settled at next Stop)"; else echo "none (self-reported promise will be BLOCKED — configure --verify or confirm completion with the user)"; fi)
+Completion promise: $(if [[ "$COMPLETION_PROMISE" != "null" ]]; then echo "\"${COMPLETION_PROMISE}\""; else echo "none"; fi)
+Verify command: $(if [[ "$VERIFY_COMMAND" != "null" ]]; then echo "\"${VERIFY_COMMAND}\" (Oracle gate — runs in background, settled at next Stop)"; else echo "none (self-reported promise will be BLOCKED — configure --verify or confirm completion with the user)"; fi)
 
 Gate protocol:
   Phase 1: Claude runs tests → decides to output <promise>
@@ -252,12 +257,12 @@ if [[ "$COMPLETION_PROMISE" != "null" ]]; then
   echo "CRITICAL - Completion Gate"
   echo "═══════════════════════════════════════════════════════════"
   echo ""
-  echo "To complete this loop, output: <promise>${COMPLETION_PROMISE//\"/}</promise>"
+  echo "To complete this loop, output: <promise>${COMPLETION_PROMISE}</promise>"
   echo ""
   if [[ "$VERIFY_COMMAND" != "null" ]]; then
     echo "⚡ ORACLE GATE ACTIVE:"
     echo "  After you output <promise>, the hook will run:"
-    echo "    ${VERIFY_COMMAND//\"/}"
+    echo "    ${VERIFY_COMMAND}"
     echo "  If exit code ≠ 0 → your promise is REJECTED → loop continues"
     echo "  You CANNOT bypass this. Run the command yourself first."
   else

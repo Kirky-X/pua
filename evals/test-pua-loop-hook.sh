@@ -96,6 +96,7 @@ await_result() {
 echo "=== PUA Loop Hook Oracle Tests ==="
 
 TMP_ROOT=$(mktemp -d)
+TMP_ROOT=$(cd "$TMP_ROOT" && pwd -P)
 trap 'rm -rf "$TMP_ROOT"' EXIT
 
 # ── Async Oracle: verified promise settles on the NEXT Stop ──────────────
@@ -398,6 +399,25 @@ else
   record_fail "session injection survives / & backslash in session id"
   printf '%s\n' "$OUT10"
   grep '^session_id:' "$STATE10" 2>/dev/null || true
+fi
+
+# Round-trip the setup output through the actual hook and local verifier.
+HOME11="$TMP_ROOT/home-json-scalar"
+PROJ11="$TMP_ROOT/project-json-scalar"
+mkdir -p "$HOME11" "$PROJ11"
+ORACLE11='test "a b" = "a b" || exit 9
+printf "%s" "a\b" > verifier-result'
+(cd "$PROJ11" && HOME="$HOME11" bash "$PLUGIN_DIR/scripts/setup-pua-loop.sh" \
+  'local offline fixture' --verify "$ORACLE11" --completion-promise 'DONE') >/dev/null
+RESULT11="$HOME11/.claude/pua/verify-$(cwd_hash "$PROJ11").result"
+TRANSCRIPT11="$PROJ11/transcript.jsonl"
+make_transcript "$TRANSCRIPT11" '<promise>DONE</promise>'
+run_hook "$HOME11" "$PROJ11" "$TRANSCRIPT11" >/dev/null
+if await_result "$RESULT11" && grep -Fqx 'a\b' "$PROJ11/verifier-result" && \
+   run_hook "$HOME11" "$PROJ11" "$TRANSCRIPT11" | grep -q 'verified by Oracle'; then
+  record_pass "setup-to-hook preserves quoted multiline verifier and session id"
+else
+  record_fail "setup-to-hook preserves quoted multiline verifier and session id"
 fi
 
 echo "==========================================="

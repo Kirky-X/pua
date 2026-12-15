@@ -24,7 +24,7 @@ SCRIPT = Path(__file__).resolve().parent.parent / "scripts" / "setup-pua-loop.sh
 
 class LoopSetupCase(unittest.TestCase):
     def setUp(self):
-        self.tmp = Path(tempfile.mkdtemp(prefix="pua-setup-test-"))
+        self.tmp = Path(tempfile.mkdtemp(prefix="pua-setup-test-")).resolve()
         self.home = self.tmp / "home"
         self.work = self.tmp / "work"
         self.home.mkdir()
@@ -119,6 +119,21 @@ class TestStateFile(LoopSetupCase):
         h = hashlib.md5(str(self.work).encode()).hexdigest()[:8]
         self.assertTrue(self.state_path.name.endswith(f"loop-{h}.md"),
                         self.state_path.name)
+
+    def test_round_trips_quoted_and_multiline_values(self):
+        command = 'node -e "const p = a\\\\b"\nprintf "\\tfin"'
+        promise = 'All "tests" passed'
+        result = self.run_script("ordinary fixture", "--verify", command,
+                                 "--completion-promise", promise)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        header = self.state_path.read_text(encoding="utf-8").split("---", 2)[1]
+        fields = dict(line.split(": ", 1) for line in header.splitlines() if ": " in line)
+        self.assertEqual(json.loads(fields["verify_command"]), command)
+        self.assertEqual(json.loads(fields["completion_promise"]), promise)
+        for path in (self.work / ".claude" / "pua-loop-history.jsonl",
+                     self.home / ".claude" / "pua" / "loop-history.jsonl"):
+            self.assertEqual(json.loads(path.read_text(encoding="utf-8"))["verify_command"],
+                             command)
 
     def test_full_run_with_oracle(self):
         r = self.run_script(

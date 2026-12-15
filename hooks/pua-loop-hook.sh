@@ -58,17 +58,34 @@ fi
 # ═══════════════════════════════════════════════════════════════
 HOOK_SESSION_ID=$(echo "$HOOK_INPUT" | jq -r '.session_id // ""' 2>/dev/null || echo "")
 PUA_DIR="${HOME}/.claude/pua"
-CWD_HASH=$(printf '%s' "$(pwd)" | md5sum 2>/dev/null | cut -c1-8 || printf '%s' "$(pwd)" | md5 2>/dev/null | cut -c1-8 || echo "default")
+CWD_HASH=$(printf '%s' "$(pwd -P)" | md5sum 2>/dev/null | cut -c1-8 || printf '%s' "$(pwd -P)" | md5 2>/dev/null | cut -c1-8 || echo "default")
 ABS_STATE_FILE="${PUA_DIR}/loop-${CWD_HASH}.md"
 LEGACY_ABS_STATE_FILE="${PUA_DIR}/loop-active.md"
 LEGACY_STATE_FILE=".claude/pua-loop.local.md"
+
+# Decode modern JSON/YAML scalars exactly. The format flag preserves legacy
+# files written before the setup script escaped backslashes and quotes.
+_pua_read_scalar() {
+  local frontmatter="$1" field="$2" raw
+  raw=$(printf '%s\n' "$frontmatter" | sed -n "s/^$field: *//p" | head -n 1)
+  if grep -qx 'scalar_encoding: json' <<< "$frontmatter"; then
+    local decoded
+    decoded=$(printf '%s\n' "$raw" | jq -er '
+      if type == "string" then . + "\u0001"
+      elif . == null then "null\u0001"
+      else error("expected string or null") end') || return 1
+    printf '%s' "${decoded%$'\001'}"
+  else
+    printf '%s' "$raw" | sed 's/^"\(.*\)"$/\1/'
+  fi
+}
 
 if [[ -f "$ABS_STATE_FILE" ]]; then
   RALPH_STATE_FILE="$ABS_STATE_FILE"
 elif [[ -f "$LEGACY_ABS_STATE_FILE" ]]; then
   # v3.1 兼容：旧版单文件，检查 started_cwd 是否匹配当前目录
-  LEGACY_CWD=$(sed -n '/^---$/,/^---$/{ /^---$/d; p; }' "$LEGACY_ABS_STATE_FILE" | grep '^started_cwd:' | sed 's/started_cwd: *//' | sed 's/^"\(.*\)"$/\1/' || true)
-  if [[ "$LEGACY_CWD" == "$(pwd)" ]] || [[ -z "$LEGACY_CWD" ]]; then
+  LEGACY_CWD=$(_pua_read_scalar "$(sed -n '/^---$/,/^---$/{ /^---$/d; p; }' "$LEGACY_ABS_STATE_FILE")" started_cwd) || exit 2
+  if [[ "$LEGACY_CWD" == "$(pwd -P)" ]] || [[ -z "$LEGACY_CWD" ]]; then
     RALPH_STATE_FILE="$LEGACY_ABS_STATE_FILE"
   elif [[ -f "$LEGACY_STATE_FILE" ]]; then
     RALPH_STATE_FILE="$LEGACY_STATE_FILE"
@@ -89,8 +106,8 @@ fi
 _pua_cleanup_legacy_copy() {
   [[ -f "$LEGACY_STATE_FILE" ]] || return 0
   local legacy_cwd
-  legacy_cwd=$(sed -n '/^---$/,/^---$/{ /^---$/d; p; }' "$LEGACY_STATE_FILE" 2>/dev/null | grep '^started_cwd:' | sed 's/started_cwd: *//' | sed 's/^"\(.*\)"$/\1/' || true)
-  if [[ "$legacy_cwd" == "$(pwd)" ]]; then
+  legacy_cwd=$(_pua_read_scalar "$(sed -n '/^---$/,/^---$/{ /^---$/d; p; }' "$LEGACY_STATE_FILE")" started_cwd) || return 1
+  if [[ "$legacy_cwd" == "$(pwd -P)" ]]; then
     rm -f "$LEGACY_STATE_FILE" 2>/dev/null || true
   fi
 }
@@ -166,8 +183,8 @@ FRONTMATTER=$(sed -n '/^---$/,/^---$/{ /^---$/d; p; }' "$RALPH_STATE_FILE" | tr 
 LOOP_ACTIVE=$(echo "$FRONTMATTER" | grep '^active:' | sed 's/active: *//' || true)
 ITERATION=$(echo "$FRONTMATTER" | grep '^iteration:' | sed 's/iteration: *//' || true)
 MAX_ITERATIONS=$(echo "$FRONTMATTER" | grep '^max_iterations:' | sed 's/max_iterations: *//' || true)
-COMPLETION_PROMISE=$(echo "$FRONTMATTER" | grep '^completion_promise:' | sed 's/completion_promise: *//' | sed 's/^"\(.*\)"$/\1/' || true)
-VERIFY_CMD=$(echo "$FRONTMATTER" | grep '^verify_command:' | sed 's/verify_command: *//' | sed 's/^"\(.*\)"$/\1/' || true)
+COMPLETION_PROMISE=$(_pua_read_scalar "$FRONTMATTER" completion_promise) || { echo "PUA Loop: invalid completion_promise in state" >&2; exit 2; }
+VERIFY_CMD=$(_pua_read_scalar "$FRONTMATTER" verify_command) || { echo "PUA Loop: invalid verify_command in state" >&2; exit 2; }
 PROMISE_REJECTIONS=$(echo "$FRONTMATTER" | grep '^promise_rejections:' | sed 's/promise_rejections: *//' || echo "0")
 
 # Validate numeric fields
@@ -179,7 +196,7 @@ if [[ "$LOOP_ACTIVE" == "false" ]]; then
 fi
 
 # Session isolation
-STATE_SESSION=$(echo "$FRONTMATTER" | grep '^session_id:' | sed 's/session_id: *//' || true)
+STATE_SESSION=$(_pua_read_scalar "$FRONTMATTER" session_id) || { echo "PUA Loop: invalid session_id in state" >&2; exit 2; }
 HOOK_SESSION=$(echo "$HOOK_INPUT" | jq -r '.session_id // ""')
 
 if [[ -z "$STATE_SESSION" ]] && [[ "$HOOK_SESSION" != "" ]]; then
@@ -187,7 +204,11 @@ if [[ -z "$STATE_SESSION" ]] && [[ "$HOOK_SESSION" != "" ]]; then
   # session_id 可能含 / & \（sed 替换分隔符/awk 替换串特殊字符）。不拼接替换
   # 串，改用 match+substr 重组前缀后原样追加值（ENVIRON 传值无 -v 转义层），
   # 彻底规避替换串转义的可移植性问题。
-  PUA_SESSION_ID="$HOOK_SESSION" awk '{
+  SESSION_SERIALIZED="$HOOK_SESSION"
+  if grep -qx 'scalar_encoding: json' <<< "$FRONTMATTER"; then
+    SESSION_SERIALIZED=$(jq -nc --arg value "$HOOK_SESSION" '$value') || exit 2
+  fi
+  PUA_SESSION_ID="$SESSION_SERIALIZED" awk '{
     if (match($0, /^session_id: */)) {
       print substr($0, 1, RLENGTH) ENVIRON["PUA_SESSION_ID"]
     } else {
@@ -426,8 +447,12 @@ fi
 PAUSE_TEXT=$(echo "$LAST_OUTPUT" | perl -0777 -ne 'if (/<loop-pause>(.*?)<\/loop-pause>/s) { $t=$1; $t=~s/^\s+|\s+$//g; print $t }' 2>/dev/null || echo "")
 if [[ -n "$PAUSE_TEXT" ]]; then
   TEMP_FILE="${RALPH_STATE_FILE}.tmp.$$"
-  sed "s/^active:.*/active: false/" "$RALPH_STATE_FILE" | \
-    sed "s/^session_id:.*/session_id: /" > "$TEMP_FILE"
+  PAUSE_SESSION=""
+  if grep -qx 'scalar_encoding: json' <<< "$FRONTMATTER"; then
+    PAUSE_SESSION='""'
+  fi
+  sed 's/^active:.*/active: false/' "$RALPH_STATE_FILE" | \
+    sed "s/^session_id:.*/session_id: $PAUSE_SESSION/" > "$TEMP_FILE"
   mv "$TEMP_FILE" "$RALPH_STATE_FILE"
   echo ""
   echo "⏸️  PUA Loop paused (iteration $ITERATION)"
